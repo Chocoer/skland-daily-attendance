@@ -1,251 +1,131 @@
-import type { Storage } from 'unstorage'
-import type { MessageCollector } from '~/utils/index'
-import { AsyncLocalStorage } from 'node:async_hooks'
+import { channel } from 'node:diagnostics_channel'
 import { useRuntimeConfig } from 'nitro/runtime-config'
-import { useStorage } from 'nitro/storage'
 import { defineTask } from 'nitro/task'
 import { createClient } from 'skland-kit'
-import { createContext } from 'unctx'
-import { attendCharacter, createMessageCollector, generateAttendanceKey, getSplitByComma } from '~/utils/index'
+import { getSplitByComma } from '~/utils/index'
 
-interface GameStats {
-  gameName: string
-  total: number
-  succeeded: number // 本次签到成功
-  alreadyAttended: number // 今天已签到
-  failed: number // 签到失败
+const loginOrigin = 'https://zonai.skland.com'
+const loginPath = '/web/v1/user/auth/generate_cred_by_code'
+
+const knownErrorCodes = new Set([
+  'ABORT_ERR',
+  'EAI_AGAIN',
+  'ECONNABORTED',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EPIPE',
+  'ETIMEDOUT',
+  'ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE',
+  'ERR_SSL_TLSV1_ALERT_INTERNAL_ERROR',
+  'ERR_SSL_UNEXPECTED_EOF_WHILE_READING',
+  'ERR_SSL_WRONG_VERSION_NUMBER',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'CERT_HAS_EXPIRED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UND_ERR_ABORTED',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_SOCKET',
+])
+
+interface DiagnosticError {
+  name?: string
+  code?: unknown
+  statusCode?: unknown
+  cause?: unknown
+  errors?: unknown[]
 }
 
-interface ExecutionStats {
-  accounts: {
-    total: number
-    successful: number // 所有角色都成功的账号
-    skipped: number // 今天已签到的账号
-    failed: number // 有失败的账号
-    failedIndexes: number[]
-  }
-  charactersByGame: Map<number, GameStats> // key: gameId
+interface ResponseEvent {
+  request?: { origin?: string, path?: string, method?: string }
+  response?: { statusCode?: number }
 }
 
-interface ProcessAccountResult {
-  accountHasError: boolean
-  charactersCount: number
-}
-
-interface AttendanceContext {
-  stats: ExecutionStats
-  messageCollector: MessageCollector
-  storage: Storage
-  maxRetries: number
-  totalAccounts: number
-}
-
-// Create attendance context instance
-const attendanceContext = createContext<AttendanceContext>({
-  asyncContext: true,
-  AsyncLocalStorage,
-})
-
-// Export composable function for accessing context
-const useAttendanceContext = attendanceContext.use
-
-const ATTENDANCE_AVAILABLE_APPCODE = ['arknights', 'endfield']
-
-async function processAccount(
-  token: string,
-  accountNumber: number,
-): Promise<ProcessAccountResult> {
-  // Get all dependencies from context
-  const { stats, messageCollector, storage, maxRetries, totalAccounts } = useAttendanceContext()
-  // Check if already attended today
-  const attendanceKey = await generateAttendanceKey(token)
-  const hasAttended = await storage.getItem(attendanceKey)
-
-  if (hasAttended) {
-    messageCollector.notify(`\n--- 账号 ${accountNumber}/${totalAccounts} ---`)
-    messageCollector.info(`今天已经签到过，跳过`)
-    stats.accounts.skipped++
-    return { accountHasError: false, charactersCount: 0 }
+/** 只收集允许公开的错误码，避免将请求、凭证或完整异常写入 Actions 日志。 */
+function summarizeError(error: unknown) {
+  const codes = new Set<string>()
+  const seen = new Set<object>()
+  const pending = [error]
+  let httpStatus: number | undefined
+  while (pending.length > 0) {
+    const current = pending.pop()
+    if (!current || typeof current !== 'object' || seen.has(current))
+      continue
+    seen.add(current)
+    const { code, statusCode, name, cause, errors } = current as DiagnosticError
+    if (typeof code === 'string' && knownErrorCodes.has(code))
+      codes.add(code)
+    if (name === 'TimeoutError' || name === 'AbortError')
+      codes.add(name)
+    if (typeof statusCode === 'number' && statusCode >= 100 && statusCode <= 599)
+      httpStatus ??= statusCode
+    if (cause)
+      pending.push(cause)
+    if (Array.isArray(errors))
+      pending.push(...errors)
   }
-
-  messageCollector.notify(`\n--- 账号 ${accountNumber}/${totalAccounts} ---`)
-  messageCollector.info(`开始处理...`)
-
-  const client = createClient()
-  const { code } = await client.collections.hypergryph.grantAuthorizeCode(token)
-  await client.signIn(code)
-
-  const { list } = await client.collections.player.getBinding()
-  // Build character list with game information preserved
-  const characterList = list
-    .filter(i => ATTENDANCE_AVAILABLE_APPCODE.includes(i.appCode))
-    .flatMap((binding) => {
-      if (binding.appCode === 'endfield') {
-        // 终末地按单个角色展开，与明日方舟不同，每个 role 需要独立签到
-        return binding.bindingList.flatMap(player =>
-          player.roles.length > 0
-            ? player.roles.map(role => ({ ...player, defaultRole: role, roles: [role] }))
-            : [player],
-        )
-      }
-      return binding.bindingList
-    })
-
-  let accountHasError = false
-  for (const character of characterList) {
-    // Initialize game stats if not exists
-    if (!stats.charactersByGame.has(character.gameId)) {
-      stats.charactersByGame.set(character.gameId, {
-        gameName: character.gameName,
-        total: 0,
-        succeeded: 0,
-        alreadyAttended: 0,
-        failed: 0,
-      })
-    }
-
-    const gameStats = stats.charactersByGame.get(character.gameId)!
-    gameStats.total++
-
-    const result = await attendCharacter(
-      client,
-      character,
-      maxRetries,
-      character.gameName,
-      retriesLeft => messageCollector.log(`操作失败，剩余重试次数: ${retriesLeft}`),
-    )
-
-    // Collect message to notification
-    if (result.hasError) {
-      messageCollector.infoError(result.message)
-      gameStats.failed++
-      accountHasError = true
-    }
-    else {
-      messageCollector.info(result.message)
-      if (result.success) {
-        gameStats.succeeded++
-      }
-      else {
-        // Already attended today
-        gameStats.alreadyAttended++
-      }
-    }
-  }
-
-  // Save attendance status only if all characters succeeded
-  if (!accountHasError) {
-    await storage.setItem(attendanceKey, true)
-    stats.accounts.successful++
-  }
-  else {
-    stats.accounts.failed++
-    stats.accounts.failedIndexes.push(accountNumber)
-  }
-
-  return { accountHasError, charactersCount: characterList.length }
+  return { codes: [...codes], httpStatus }
 }
 
 export default defineTask<'success' | 'failed'>({
-  meta: {
-    name: 'attendance',
-    description: '每日签到',
-  },
+  meta: { name: 'attendance', description: '森空岛登录诊断' },
   async run() {
-    const config = useRuntimeConfig()
-
-    const tokens = getSplitByComma(config.tokens)
-
-    const notificationUrls = getSplitByComma(config.notificationUrls)
-
-    const messageCollector = createMessageCollector({
-      notificationUrls,
-    })
-
+    const tokens = getSplitByComma(useRuntimeConfig().tokens)
     if (tokens.length === 0) {
-      messageCollector.log('未配置任何账号，跳过签到任务')
-      return { result: 'success' }
+      console.log('login diagnostic: NO_CONFIGURED_ACCOUNTS')
+      return { result: 'failed' }
     }
 
-    const storage = useStorage()
-
-    messageCollector.notify('## 森空岛每日签到')
-
-    const maxRetries = Number(config.maxRetries)
-
-    // Initialize statistics
-    const stats: ExecutionStats = {
-      accounts: {
-        total: tokens.length,
-        successful: 0,
-        skipped: 0,
-        failed: 0,
-        failedIndexes: [],
-      },
-      charactersByGame: new Map(),
+    // 即使 SDK 在解析阶段抛错，也能区分服务器是否已经返回 HTTP 响应。
+    const responseChannel = channel('undici:request:headers')
+    let loginHttpStatus: number | undefined
+    const observeResponse = (message: unknown) => {
+      const { request, response } = message as ResponseEvent
+      if (request?.origin === loginOrigin && request.path === loginPath && request.method === 'POST')
+        loginHttpStatus = response?.statusCode
     }
 
-    let hasFailed = false
-
-    const ctx = {
-      stats,
-      messageCollector,
-      storage,
-      maxRetries,
-      totalAccounts: tokens.length,
-    }
-
-    // Create context scope for async operations
-    await attendanceContext.call(ctx, async () => {
-      // Process each account within the context
+    responseChannel.subscribe(observeResponse)
+    let failed = false
+    try {
+      // 沿用原任务的串行登录，换取凭证后结束当前账号的处理。
       for (const [index, token] of tokens.entries()) {
-        const accountNumber = index + 1
-
+        const account = index + 1
+        let stage = 'grant_authorize_code'
+        let startedAt = performance.now()
+        loginHttpStatus = undefined
         try {
-          const result = await processAccount(token, accountNumber)
-
-          if (result.accountHasError) {
-            hasFailed = true
-          }
+          const client = createClient()
+          const { code } = await client.collections.hypergryph.grantAuthorizeCode(token)
+          console.log('login diagnostic:', JSON.stringify({ account, stage, result: 'success', elapsedMs: Math.round(performance.now() - startedAt) }))
+          stage = 'skland_sign_in'
+          startedAt = performance.now()
+          await client.signIn(code)
+          console.log('login diagnostic:', JSON.stringify({ account, stage, result: 'success', elapsedMs: Math.round(performance.now() - startedAt), httpStatus: loginHttpStatus }))
         }
         catch (error) {
-          const { stats, messageCollector } = useAttendanceContext()
-          const errorMessage = error instanceof Error ? error.message : String(error)
-          messageCollector.notify(`\n--- 账号 ${accountNumber}/${tokens.length} ---`)
-          messageCollector.infoError(`处理失败: ${errorMessage}`)
-          hasFailed = true
-          stats.accounts.failed++
-          stats.accounts.failedIndexes.push(accountNumber)
+          const { codes, httpStatus } = summarizeError(error)
+          console.log('login diagnostic:', JSON.stringify({
+            account,
+            stage,
+            result: 'failed',
+            elapsedMs: Math.round(performance.now() - startedAt),
+            httpStatus: httpStatus ?? loginHttpStatus,
+            codes,
+          }))
+          failed = true
         }
       }
-    })
-
-    // Output execution summary
-    messageCollector.notify(`\n========== 执行摘要 ==========`)
-    messageCollector.notify(`账号统计:`)
-    messageCollector.notify(`  • 总数: ${stats.accounts.total}`)
-    messageCollector.notify(`  • 成功: ${stats.accounts.successful}`)
-    messageCollector.notify(`  • 跳过: ${stats.accounts.skipped}`)
-    if (stats.accounts.failed > 0) {
-      messageCollector.notifyError(`  • 失败: ${stats.accounts.failed} (账号 #${stats.accounts.failedIndexes.join(', #')})`)
+      return { result: failed ? 'failed' : 'success' }
     }
-
-    // Output game-specific statistics
-    if (stats.charactersByGame.size > 0) {
-      for (const gameStats of stats.charactersByGame.values()) {
-        messageCollector.notify(`\n【${gameStats.gameName}】角色统计:`)
-        messageCollector.notify(`  • 总数: ${gameStats.total}`)
-        messageCollector.notify(`  • 本次签到成功: ${gameStats.succeeded}`)
-        messageCollector.notify(`  • 今天已签到: ${gameStats.alreadyAttended}`)
-        if (gameStats.failed > 0) {
-          messageCollector.notifyError(`  • 签到失败: ${gameStats.failed}`)
-        }
-      }
+    finally {
+      responseChannel.unsubscribe(observeResponse)
     }
-
-    if (stats.accounts.successful > 0 || stats.accounts.failed > 0)
-      await messageCollector.push()
-
-    return { result: hasFailed ? 'failed' : 'success' }
   },
 })
